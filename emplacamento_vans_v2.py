@@ -4310,35 +4310,36 @@ elif pagina == "painel":
         st.success(f"✅ Nenhum cliente emplacou na concorrência em {periodo_label}.")
 
     # ══════════════════════════════════════════════════════
-    # SEÇÃO 7 — BOTÃO DASHBOARD EXCEL POR CNPJ
+    # SEÇÃO 7 — RELATÓRIO GERENCIAL (mesmo modelo do app de caminhões)
     # ══════════════════════════════════════════════════════
     st.markdown("<br>", unsafe_allow_html=True)
-    st.markdown('<div class="sec-title">📊 Dashboard Excel — Resumo por Cliente</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="alert-blue">📋 Gera um Excel completo com cada CNPJ, quantos chassis emplacou, '
-        'em qual concessionária, se está na carteira de algum vendedor, qual modelo — '
-        'ideal para revisão semanal ou mensal.</div>',
-        unsafe_allow_html=True
-    )
-
+    st.markdown('<div class="sec-title">📊 Relatório Gerencial</div>', unsafe_allow_html=True)
+    st.caption("Abre no Excel com painel de indicadores, gráficos, botões para navegar entre as abas e filtro/ordenação "
+               "em cada coluna. Azul = De Nigris · vermelho = perdas · verde = oportunidades. Inclui volume por cliente, "
+               "por cidade, por consultor, por modelo e a lista completa de emplacamentos.")
+    _chave_rel_p = ("van_painel", periodo_label, len(df_p))
     col_dash1, col_dash2 = st.columns([1, 3])
     with col_dash1:
-        gerar_dash = st.button("📊 Gerar Dashboard Excel", use_container_width=True, type="primary", key="btn_dash_painel")
+        gerar_dash = st.button("📊 Preparar relatório gerencial", use_container_width=True, type="primary", key="btn_dash_painel")
     with col_dash2:
         st.markdown(f"<small style='color:#86868b;'>Período: <strong>{periodo_label}</strong> · {len(df_p):,} emplacamentos · {df_p['CNPJ_NORM'].nunique():,} clientes únicos</small>", unsafe_allow_html=True)
-
     if gerar_dash:
-        with st.spinner("Gerando dashboard... aguarde"):
-            buf_dash = gerar_dashboard_gestao(df_p, df_cart, get_vendedores_ativos(), periodo_label)
-        fname = f"dashboard_{periodo_label.replace(' ','_').replace('/','_').replace(',','').strip()}.xlsx"
-        st.download_button(
-            f"⬇️ Baixar Dashboard — {periodo_label}",
-            buf_dash,
-            file_name=fname,
+        with st.spinner("Montando o relatório..."):
+            _dp = df_p.copy()
+            _cart_vp = (df_cart.drop_duplicates("CNPJ_NORM").set_index("CNPJ_NORM")["VENDEDOR"].astype(str).str.strip().str.title().to_dict()
+                        if df_cart is not None else {})
+            _vends_rp = get_vendedores_ativos()
+            _donop = {c: (_cart_vp.get(c) or (get_consultor_distribuido(c, _vends_rp) or "Sem vendedor").title())
+                      for c in _dp["CNPJ_NORM"].astype(str).unique()}
+            _dp["Consultor"] = _dp["CNPJ_NORM"].astype(str).map(_donop)
+            _cn_cart_p = set(df_cart["CNPJ_NORM"].dropna()) if df_cart is not None else set()
+            st.session_state["_rel_p"] = (_chave_rel_p, montar_relatorio_gerencial(_dp, _cn_cart_p, "Vans", periodo_label))
+    _rel_okp = st.session_state.get("_rel_p")
+    if _rel_okp and _rel_okp[0] == _chave_rel_p:
+        fname = f"relatorio_gerencial_vans_{periodo_label.replace(' ','_').replace('/','_').replace(',','').strip()}.xlsx"
+        st.download_button(f"⬇️ Baixar relatório gerencial — {periodo_label}", _rel_okp[1], file_name=fname, type="primary",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="dl_dash_painel"
-        )
-        st.success(f"✅ Dashboard gerado com {df_p['CNPJ_NORM'].nunique():,} clientes e {len(df_p):,} emplacamentos!")
+            use_container_width=True, key="dl_dash_painel")
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # PÁGINA: GESTÃO & PERFORMANCE
