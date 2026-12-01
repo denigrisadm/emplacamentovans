@@ -1131,6 +1131,120 @@ def mascara_exclusao(df_emp):
             if tn: m = m | nomes.str.contains(tn, regex=False, na=False)
     return m
 
+# ════════════════════════════════════════════════════════════════
+# VENDAS DA COMERCIAL — chassis informados pela gestão. A base do Detran às vezes traz a
+# concessionária errada (Distribuidora / outra De Nigris / outra loja). Todo chassi desta lista
+# conta como venda da Comercial de Veículos De Nigris. Guardado na branch "dados-gestao".
+# ════════════════════════════════════════════════════════════════
+_VC_ARQ = "data/vendas_comercial.json"
+_VC_NOME = "COMERCIAL DE VEICULOS DE NIGRIS LTDA"
+
+def _vc_norm(x):
+    return re.sub(r"[^A-Z0-9]", "", str(x).upper())
+
+@st.cache_resource(show_spinner=False)
+def _vc_store():
+    store = {"itens": {}, "sha": None, "erro": "", "lock": _threading.Lock()}
+    try:
+        dados, sha = _gh_json_branch_ler(_repo_acessos(), _EXCL_BRANCH, _VC_ARQ)
+        if isinstance(dados, dict):
+            store["itens"] = dict(dados.get("itens", {}))
+            store["sha"] = sha
+    except Exception as e:
+        store["erro"] = f"Leitura das vendas informadas: {e}"
+    return store
+
+def vc_itens():
+    s = _vc_store()
+    with s["lock"]:
+        return dict(s["itens"])
+
+def salvar_vc(itens):
+    s = _vc_store()
+    with s["lock"]:
+        s["itens"] = dict(itens)
+        payload = {"atualizado_em": _agora_brt().strftime("%Y-%m-%dT%H:%M:%S"), "itens": dict(s["itens"])}
+        ok, sha, err = _gh_json_branch_gravar(_repo_acessos(), _EXCL_BRANCH, _VC_ARQ, payload, s.get("sha"),
+                                              "Vendas da Comercial (chassis informados)")
+        s["sha"] = sha if ok else None
+        s["erro"] = "" if ok else f"A lista vale agora, mas não foi salva no GitHub ({err}) — some se o app reiniciar."
+    return ok
+
+def _vc_chassis_norm(df_emp):
+    return df_emp["Chassi"].astype(str).str.upper().str.replace(r"[^A-Z0-9]", "", regex=True)
+
+def vc_mascara(df_emp, itens=None):
+    """True nos emplacamentos cujo chassi foi informado (completo, ou pelos últimos dígitos)."""
+    itens = vc_itens() if itens is None else itens
+    if df_emp is None or df_emp.empty or not itens or "Chassi" not in df_emp.columns:
+        return pd.Series(False, index=getattr(df_emp, "index", None))
+    ch = _vc_chassis_norm(df_emp)
+    m = ch.isin({k for k in itens if len(k) >= 17})
+    curtos = {}
+    for k in itens:
+        if 6 <= len(k) < 17:
+            curtos.setdefault(len(k), set()).add(k)
+    for n, ks in curtos.items():
+        m = m | ch.str[-n:].isin(ks)
+    return m
+
+def aplicar_vendas_comercial(df_emp):
+    """Chassi informado pela gestão = venda da Comercial, qualquer que seja a concessionária da base."""
+    if df_emp is None or df_emp.empty:
+        return df_emp
+    try:
+        itens = vc_itens()
+        if not itens:
+            return df_emp
+        m = vc_mascara(df_emp, itens)
+        if not m.any():
+            return df_emp
+        out = df_emp.copy(deep=False)
+        out["Concessionário"] = out["Concessionário"].where(~m, _VC_NOME)
+        return out
+    except Exception as _e:
+        st.session_state["_vc_erro"] = str(_e)
+        return df_emp
+
+def vc_ler_entrada(texto, arquivo):
+    """Lê chassis colados e/ou de uma planilha. Aceita chassi completo ou os últimos dígitos (mín. 6)."""
+    achados = []
+    for tok in re.split(r"[\s,;|/]+", texto or ""):
+        t = _vc_norm(tok)
+        if len(t) >= 6:
+            achados.append(t)
+    if arquivo is not None:
+        nome = (getattr(arquivo, "name", "") or "").lower()
+        bruto = arquivo.getvalue()
+        if nome.endswith(".csv"):
+            try:
+                tab = pd.read_csv(BytesIO(bruto), dtype=str, sep=None, engine="python", header=None)
+            except Exception:
+                tab = pd.read_csv(BytesIO(bruto), dtype=str, header=None, encoding="latin-1", sep=None, engine="python")
+            abas = [tab]
+        else:
+            abas = list(pd.read_excel(BytesIO(bruto), dtype=str, header=None, sheet_name=None).values())
+        for tab in abas:
+            tab = tab.fillna("")
+            col = None
+            for i in range(min(len(tab), 15)):
+                for j, v in enumerate(tab.iloc[i].tolist()):
+                    if "CHASSI" in _vc_norm(v):
+                        col = (i, j); break
+                if col: break
+            if col:
+                for v in tab.iloc[col[0] + 1:, col[1]].tolist():
+                    t = _vc_norm(v)
+                    if len(t) >= 6:
+                        achados.append(t)
+            else:   # sem cabeçalho "Chassi": pega tudo que tem cara de chassi (17 caracteres)
+                for v in tab.astype(str).values.ravel().tolist():
+                    t = _vc_norm(v)
+                    if len(t) == 17 and re.search(r"\d", t) and re.search(r"[A-Z]", t):
+                        achados.append(t)
+    return list(dict.fromkeys(achados))
+
+
 def aplicar_exclusoes(df_emp, df_cart, perfil):
     """Excluídos ficam com 'GESTÃO' (nenhum vendedor). Para vendedor, somem de todas as telas."""
     st.session_state["_excl_cnpjs"] = set()
@@ -2714,6 +2828,7 @@ df_area = st.session_state.df_area
 df_cart = st.session_state.df_cart
 # df_emp já foi mergeado em carregar_dados_se_necessario com cache
 df_emp = st.session_state.get("_df_emp_merged")
+df_emp = aplicar_vendas_comercial(df_emp)
 df_emp, df_cart = aplicar_exclusoes(df_emp, df_cart, perfil)
 
 PAGINAS_GESTOR  = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun."),("admin","⚙️","Admin")]
@@ -4750,6 +4865,91 @@ elif pagina == "admin":
         </div>
         """, unsafe_allow_html=True)
 
+        # ══════════ VENDAS DA COMERCIAL — chassis informados ══════════
+        st.markdown('<div class="sec-title">🏁 Vendas da Comercial — chassis vendidos aqui</div>', unsafe_allow_html=True)
+        st.caption("A base de emplacamentos às vezes traz a concessionária errada (De Nigris Distribuidora, outra loja De Nigris "
+                   "ou outra concessionária). Todo chassi desta lista passa a contar como venda da **Comercial de Veículos De Nigris** "
+                   "em todas as telas e no relatório gerencial. Vale o chassi completo (17 caracteres) ou os últimos 8 dígitos. "
+                   "Se o veículo ainda não apareceu na base, ele fica guardado e é corrigido quando chegar.")
+        _vc_st = _vc_store()
+        _vc = vc_itens()
+        _vc_msg = st.session_state.pop("_vc_msg", None)
+        if _vc_msg:
+            (st.success if _vc_msg[0] else st.warning)(_vc_msg[1])
+        with st.form("form_vendas_comercial", clear_on_submit=True):
+            _vc_txt = st.text_area("Cole os chassis (um por linha, ou separados por vírgula ou espaço)", height=110,
+                                   placeholder="9BM958414PB123456\n9BM958414PB654321")
+            _vc_arq = st.file_uploader("…ou envie a planilha de vendas com a coluna Chassi (.xlsx ou .csv)",
+                                       type=["xlsx", "xls", "csv"], key="up_vendas_comercial")
+            _vc_obs = st.text_input("Observação (opcional)", placeholder="Ex.: vendas de novembro")
+            _vc_add = st.form_submit_button("➕ Lançar como venda da Comercial", use_container_width=True)
+        if _vc_add:
+            try:
+                _vc_novos = vc_ler_entrada(_vc_txt, _vc_arq)
+            except Exception as _e:
+                _vc_novos = None
+                st.error(f"Não consegui ler a planilha: {_e}")
+            if _vc_novos is not None and not _vc_novos:
+                st.error("Nenhum chassi encontrado. Cole os chassis ou envie uma planilha com a coluna \"Chassi\".")
+            elif _vc_novos:
+                _agora_vc = _agora_brt().strftime("%d/%m/%Y %H:%M")
+                _n_novo = sum(1 for c in _vc_novos if c not in _vc)
+                for c in _vc_novos:
+                    if c not in _vc:
+                        _vc[c] = {"por": st.session_state.user, "em": _agora_vc, "obs": (_vc_obs or "").strip()}
+                _ok = salvar_vc(_vc)
+                st.session_state["_vc_msg"] = (_ok, (f"✅ {_n_novo} chassi(s) lançado(s) como venda da Comercial"
+                                                     + (f" · {len(_vc_novos) - _n_novo} já estavam na lista" if len(_vc_novos) > _n_novo else "") + ".")
+                                               if _ok else _vc_st["erro"])
+                st.rerun()
+
+        if _vc:
+            _vc_base = st.session_state.get("_df_emp_merged")
+            if _vc_base is None:
+                _vc_base = df_emp
+            _vc_achou, _vc_rows = set(), []
+            if _vc_base is not None and not _vc_base.empty:
+                _mvc = vc_mascara(_vc_base, _vc)
+                _hit = _vc_base[_mvc].copy()
+                _chn = _vc_chassis_norm(_hit)
+                _curtos = [k for k in _vc if len(k) < 17]
+                for (_i, r), c in zip(_hit.iterrows(), _chn):
+                    k = c if c in _vc else next((k for k in _curtos if c.endswith(k)), c)
+                    _vc_achou.add(k)
+                    _vc_rows.append({"Data": pd.to_datetime(r.get("Data emplacamento"), errors="coerce"),
+                                     "Chassi": r.get("Chassi", ""), "Placa": r.get("Placa", ""),
+                                     "Cliente": r.get("NOMEPROPRIETARIO", ""), "Cidade": r.get("NO_CIDADE", ""),
+                                     "Modelo": r.get("Modelo", ""),
+                                     "Concessionária na base": r.get("Concessionário", ""),
+                                     "Situação": "✅ Já estava como Comercial" if bool(is_denigris(pd.Series([r.get("Concessionário", "")])).iloc[0])
+                                                 else "🔁 Corrigido para Comercial",
+                                     "Lançado em": _vc.get(k, {}).get("em", ""), "Obs.": _vc.get(k, {}).get("obs", "")})
+            _vc_df = pd.DataFrame(_vc_rows)
+            _n_corr = int((_vc_df["Situação"] == "🔁 Corrigido para Comercial").sum()) if not _vc_df.empty else 0
+            _pend = [k for k in _vc if k not in _vc_achou]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Chassis lançados", f"{len(_vc):,}".replace(",", "."))
+            k2.metric("Encontrados na base", f"{len(_vc_df):,}".replace(",", "."))
+            k3.metric("Corrigidos para Comercial", f"{_n_corr:,}".replace(",", "."))
+            k4.metric("Ainda não emplacados", f"{len(_pend):,}".replace(",", "."))
+            if not _vc_df.empty:
+                st.dataframe(_vc_df.sort_values("Data", ascending=False), use_container_width=True, hide_index=True,
+                             column_config={"Data": st.column_config.DateColumn("Data", format="DD/MM/YYYY")})
+            if _pend:
+                with st.expander(f"⏳ {len(_pend)} chassi(s) ainda não encontrados na base de emplacamentos"):
+                    st.dataframe(pd.DataFrame([{"Chassi": k, "Lançado em": _vc[k].get("em", ""), "Por": _vc[k].get("por", ""),
+                                                "Obs.": _vc[k].get("obs", "")} for k in _pend]),
+                                 use_container_width=True, hide_index=True)
+            _vc_rem = st.multiselect("Tirar chassi(s) da lista", list(_vc.keys()), key="vc_remover")
+            if _vc_rem and st.button("↩️ Remover da lista", key="btn_vc_rem"):
+                for k in _vc_rem:
+                    _vc.pop(k, None)
+                _ok = salvar_vc(_vc)
+                st.session_state["_vc_msg"] = (_ok, f"✅ {len(_vc_rem)} chassi(s) removido(s)." if _ok else _vc_st["erro"])
+                st.rerun()
+        if _vc_st.get("erro"):
+            st.warning("⚠️ " + _vc_st["erro"])
+        st.markdown("<br>", unsafe_allow_html=True)
         # ══════════ ATUALIZAÇÃO SEMANAL AUTOMÁTICA ══════════
         st.markdown('<div class="sec-title">🔄 Atualização semanal de Emplacamentos</div>', unsafe_allow_html=True)
         st.caption("Selecione o relatório de enriquecimento exatamente como baixou. O app limpa, formata CNPJ, "
