@@ -1026,6 +1026,464 @@ def painel_acessos(USERS):
         else:
             st.info("Ainda não há acessos registrados desde a atualização.")
 
+
+# ════════════════════════════════════════════════════════════════
+# EXCLUSÕES DA GESTÃO — clientes (locadoras, PF com CPF mascarado, termos no nome) que NÃO
+# aparecem para vendedor. Gestor/gerente continuam vendo. Guardado na branch "dados-gestao".
+# ════════════════════════════════════════════════════════════════
+_EXCL_BRANCH = "dados-gestao"
+_EXCL_ARQ = "data/exclusoes.json"
+
+def _gh_json_branch_ler(cfg, branch, caminho):
+    token, repo, _b = cfg
+    if not (token and repo):
+        return None, None
+    cod, js = _gh_api("GET", f"https://api.github.com/repos/{repo}/contents/{caminho}?ref={branch}", token)
+    if cod == 200:
+        try:
+            return json.loads(base64.b64decode(js["content"].replace("\n", "")).decode("utf-8")), js.get("sha")
+        except Exception:
+            pass
+    if cod == 200 and js.get("download_url"):   # arquivo > 1 MB: conteúdo vem pelo download_url
+        try:
+            import urllib.request
+            req = urllib.request.Request(js["download_url"], headers={"Authorization": f"token {token}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode("utf-8")), js.get("sha")
+        except Exception:
+            return None, None
+    return None, None
+
+def _gh_json_branch_gravar(cfg, branch, caminho, payload, sha, mensagem):
+    """Grava JSON numa branch separada (cria a branch se faltar). Retorna (ok, novo_sha, erro)."""
+    token, repo, base_branch = cfg
+    if not (token and repo):
+        return False, sha, "GitHub não configurado (GH_TOKEN)"
+    api = f"https://api.github.com/repos/{repo}"
+    cod, _ = _gh_api("GET", f"{api}/git/ref/heads/{branch}", token)
+    if cod == 404:
+        c2, ref = _gh_api("GET", f"{api}/git/ref/heads/{base_branch or 'main'}", token)
+        if c2 != 200:
+            return False, sha, f"HTTP {c2} ao ler a branch principal"
+        c3, r3 = _gh_api("POST", f"{api}/git/refs", token, {"ref": f"refs/heads/{branch}", "sha": ref["object"]["sha"]})
+        if c3 not in (200, 201):
+            return False, sha, f"HTTP {c3} ao criar a branch: {r3.get('message', '')}"
+    elif cod != 200:
+        return False, sha, f"HTTP {cod} ao ler a branch {branch}"
+    conteudo = base64.b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode()
+    for _t in range(2):
+        if sha is None:
+            c4, r4 = _gh_api("GET", f"{api}/contents/{caminho}?ref={branch}", token)
+            sha = r4.get("sha") if c4 == 200 else None
+        corpo = {"message": mensagem, "content": conteudo, "branch": branch}
+        if sha: corpo["sha"] = sha
+        c5, r5 = _gh_api("PUT", f"{api}/contents/{caminho}", token, corpo, timeout=30)
+        if c5 in (200, 201):
+            return True, r5.get("content", {}).get("sha"), ""
+        sha = None
+    return False, None, f"HTTP {c5}: {r5.get('message', '')}"
+
+@st.cache_resource(show_spinner=False)
+def _excl_store():
+    store = {"itens": {}, "pf": False, "termos": [], "sha": None, "erro": "", "lock": _threading.Lock()}
+    try:
+        dados, sha = _gh_json_branch_ler(_repo_acessos(), _EXCL_BRANCH, _EXCL_ARQ)
+        if isinstance(dados, dict):
+            store["itens"] = dict(dados.get("itens", {}))
+            store["pf"] = bool(dados.get("ocultar_pf_mascarado", False))
+            store["termos"] = [str(t) for t in dados.get("termos", []) if str(t).strip()]
+            store["sha"] = sha
+    except Exception as e:
+        store["erro"] = f"Leitura das exclusões: {e}"
+    return store
+
+def _excl_cfg():
+    st_ = _excl_store()
+    with st_["lock"]:
+        return dict(st_["itens"]), bool(st_["pf"]), list(st_["termos"])
+
+def cnpjs_excluidos():
+    return set(_excl_cfg()[0].keys())
+
+def salvar_exclusoes(itens=None, pf=None, termos=None):
+    st_ = _excl_store()
+    with st_["lock"]:
+        if itens is not None: st_["itens"] = dict(itens)
+        if pf is not None: st_["pf"] = bool(pf)
+        if termos is not None: st_["termos"] = [t for t in termos if str(t).strip()]
+        payload = {"atualizado_em": _agora_brt().strftime("%Y-%m-%dT%H:%M:%S"), "itens": dict(st_["itens"]),
+                   "ocultar_pf_mascarado": st_["pf"], "termos": list(st_["termos"])}
+    ok, sha, err = _gh_json_branch_gravar(_repo_acessos(), _EXCL_BRANCH, _EXCL_ARQ, payload, st_.get("sha"), "Exclusões da gestão")
+    st_["sha"] = sha if ok else None
+    st_["erro"] = "" if ok else f"Exclusão vale agora, mas não foi salva no GitHub ({err}) — some se o app reiniciar."
+    return ok
+
+def mascara_exclusao(df_emp):
+    """True nas linhas que NÃO podem aparecer para vendedor (CNPJ excluído, CPF mascarado, nome com termo)."""
+    itens, pf, termos = _excl_cfg()
+    m = df_emp["CNPJ_NORM"].isin(set(itens))
+    if pf and "CPFCNPJPROPRIETARIO" in df_emp.columns:
+        m = m | df_emp["CPFCNPJPROPRIETARIO"].astype(str).str.contains("*", regex=False, na=False)
+    if termos and "NOMEPROPRIETARIO" in df_emp.columns:
+        nomes = norm_str_series(df_emp["NOMEPROPRIETARIO"].fillna("").astype(str))
+        for t in termos:
+            tn = norm_str(t)
+            if tn: m = m | nomes.str.contains(tn, regex=False, na=False)
+    return m
+
+def aplicar_exclusoes(df_emp, df_cart, perfil):
+    """Excluídos ficam com 'GESTÃO' (nenhum vendedor). Para vendedor, somem de todas as telas."""
+    st.session_state["_excl_cnpjs"] = set()
+    if df_emp is None or df_emp.empty:
+        return df_emp, df_cart
+    itens, pf, termos = _excl_cfg()
+    if not (itens or pf or termos):
+        return df_emp, df_cart
+    m = mascara_exclusao(df_emp)
+    if not m.any():
+        return df_emp, df_cart
+    excl = set(df_emp.loc[m, "CNPJ_NORM"].astype(str))
+    st.session_state["_excl_cnpjs"] = excl
+    if "RESP_KEYS" in df_emp.columns:
+        df_emp = df_emp.copy(deep=False)
+        df_emp["RESP_KEY"] = df_emp["RESP_KEY"].where(~m, None)
+        df_emp["RESP_KEYS"] = df_emp["RESP_KEYS"].where(~m, "|GESTÃO|")
+        if "RESP_ORIGEM" in df_emp.columns:
+            df_emp["RESP_ORIGEM"] = df_emp["RESP_ORIGEM"].where(~m, "Exclusão da gestão")
+        _rm = dict(st.session_state.get("_resp_map") or {})
+        for c in excl: _rm[c] = "Gestão (excluído dos vendedores)"
+        st.session_state["_resp_map"] = _rm
+    if perfil not in ("gestor", "gerente"):
+        df_emp = df_emp[~m]
+        if df_cart is not None and "CNPJ_NORM" in df_cart.columns:
+            mc = df_cart["CNPJ_NORM"].isin(set(itens) | excl)
+            _col_nome = next((c for c in ("Nome", "NOME", "Razão Social", "RAZAO SOCIAL") if c in df_cart.columns), None)
+            if termos and _col_nome:
+                _nc = norm_str_series(df_cart[_col_nome].fillna("").astype(str))
+                for t in termos:
+                    tn = norm_str(t)
+                    if tn: mc = mc | _nc.str.contains(tn, regex=False, na=False)
+            df_cart = df_cart[~mc]
+    return df_emp, df_cart
+
+# ════════════════════════════════════════════════════════════════
+# RELATÓRIO GERENCIAL (xlsx) — visual De Nigris: preto, dourado, azul (De Nigris),
+# vermelho (perdas), verde (oportunidades). Botões de navegação, tabelas com
+# filtro/ordenação no cabeçalho, painel congelado e gráficos nativos do Excel.
+# ════════════════════════════════════════════════════════════════
+_RG_PRETO, _RG_DOURADO, _RG_AZUL, _RG_VERM, _RG_VERDE = "111111", "C9A227", "0B5ED7", "D62828", "1E8E3E"
+_RG_AZUL_CL, _RG_VERM_CL, _RG_VERDE_CL, _RG_OURO_CL, _RG_CINZA = "E8F0FE", "FDECEC", "E6F4EA", "FBF5E1", "F5F5F7"
+
+def _rg_tom_coluna(nome):
+    n = unicodedata.normalize("NFKD", str(nome)).encode("ascii", "ignore").decode().upper()
+    if "NIGRIS" in n and "%" not in n: return "azul"
+    if any(k in n for k in ("CONCORR", "PERDID", "PERDA")): return "verm"
+    if any(k in n for k in ("OPORTUN", "SEM CARTEIRA", "NAO CADASTR")): return "verde"
+    return ""
+
+def gerar_relatorio_gerencial_xlsx(segmento, periodo, kpis, abas):
+    """segmento: 'Caminhões' | 'Vans'. kpis: lista de (rótulo, valor, sub, tom).
+    abas: lista de dicts {nome, titulo, descricao, df, tom ('azul'|'verm'|'verde'|'ouro'),
+    destaque_linha: (coluna, valor, tom) opcional}. Retorna bytes do .xlsx."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from openpyxl.formatting.rule import DataBarRule, ColorScaleRule, CellIsRule, FormulaRule
+    from openpyxl.chart import BarChart, Reference
+
+    cor = {"azul": _RG_AZUL, "verm": _RG_VERM, "verde": _RG_VERDE, "ouro": _RG_DOURADO, "": _RG_PRETO}
+    cor_cl = {"azul": _RG_AZUL_CL, "verm": _RG_VERM_CL, "verde": _RG_VERDE_CL, "ouro": _RG_OURO_CL, "": _RG_CINZA}
+    fill = lambda c: PatternFill("solid", start_color=c, end_color=c)
+    fino = Side(style="thin", color="DDDDDD")
+    agora = _agora_brt().strftime("%d/%m/%Y %H:%M") if "_agora_brt" in globals() else pd.Timestamp.now().strftime("%d/%m/%Y %H:%M")
+
+    wb = Workbook()
+    ws = wb.active; ws.title = "Painel"
+    ws.sheet_view.showGridLines = False
+    for c in range(1, 15): ws.column_dimensions[get_column_letter(c)].width = 14
+    ws.column_dimensions["A"].width = 3
+
+    def faixa_titulo(sh, titulo, sub, ate_col=14, tom=""):
+        for r in (1, 2, 3):
+            for c in range(1, ate_col + 1):
+                sh.cell(r, c).fill = fill(_RG_PRETO)
+        sh.row_dimensions[1].height = 8; sh.row_dimensions[2].height = 30; sh.row_dimensions[3].height = 20
+        t = sh.cell(2, 2, titulo); t.font = Font(name="Calibri", size=18, bold=True, color=_RG_DOURADO)
+        s = sh.cell(3, 2, sub); s.font = Font(name="Calibri", size=10, color="FFFFFF")
+        for c in range(1, ate_col + 1):          # filete dourado (ou da cor da aba)
+            sh.cell(4, c).fill = fill(cor.get(tom) if tom else _RG_DOURADO)
+        sh.row_dimensions[4].height = 4
+
+    def botao(sh, linha, col, texto, destino, tom="", largura=2):
+        if largura > 1:
+            sh.merge_cells(start_row=linha, start_column=col, end_row=linha, end_column=col + largura - 1)
+        b = sh.cell(linha, col, texto)
+        b.hyperlink = f"#'{destino}'!A1"
+        cor_fundo = cor.get(tom, _RG_PRETO) if tom else _RG_PRETO
+        b.font = Font(bold=True, color=_RG_DOURADO if not tom else "FFFFFF", size=10)
+        b.alignment = Alignment(horizontal="center", vertical="center")
+        for c in range(col, col + largura):
+            sh.cell(linha, c).fill = fill(cor_fundo)
+        sh.row_dimensions[linha].height = 24
+
+    faixa_titulo(ws, "COMERCIAL DE NIGRIS  ·  Relatório Gerencial", f"{segmento}  ·  Período: {periodo}  ·  Gerado em {agora}")
+
+    # ── KPIs (cartões) ──
+    linha_k = 6; col = 2
+    for i, (rot, val, sub, tom) in enumerate(kpis):
+        if i and i % 6 == 0:
+            linha_k += 5; col = 2
+        ws.merge_cells(start_row=linha_k, start_column=col, end_row=linha_k, end_column=col + 1)
+        ws.merge_cells(start_row=linha_k + 1, start_column=col, end_row=linha_k + 2, end_column=col + 1)
+        ws.merge_cells(start_row=linha_k + 3, start_column=col, end_row=linha_k + 3, end_column=col + 1)
+        a = ws.cell(linha_k, col, str(rot).upper()); a.font = Font(size=8, bold=True, color="6E6E73")
+        v = ws.cell(linha_k + 1, col, val); v.font = Font(size=22, bold=True, color=cor.get(tom, _RG_PRETO))
+        if isinstance(val, (int, float, np.integer)) and not isinstance(val, bool):
+            v.number_format = "#,##0"
+        b = ws.cell(linha_k + 3, col, sub or ""); b.font = Font(size=8, color="6E6E73")
+        for r in range(linha_k, linha_k + 4):
+            for c in (col, col + 1):
+                ws.cell(r, c).fill = fill(cor_cl.get(tom, _RG_CINZA))
+                ws.cell(r, c).alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
+        for c in (col, col + 1):
+            ws.cell(linha_k, c).border = Border(top=Side(style="thick", color=cor.get(tom, _RG_PRETO)))
+        col += 2
+    linha_menu = linha_k + 5
+
+    # ── Botões de navegação ──
+    ws.cell(linha_menu, 2, "NAVEGAR  ▸  clique num botão para abrir a aba").font = Font(size=9, bold=True, color="6E6E73")
+    col = 2; lin = linha_menu + 1
+    for i, ab in enumerate(abas):
+        if col > 12:
+            col = 2; lin += 2
+        botao(ws, lin, col, f"{ab.get('icone', '▸')}  {ab.get('botao', ab['nome'])}", ab["nome"], ab.get("tom", ""))
+        col += 2
+    linha_graf = lin + 3
+    ws.cell(linha_graf - 1, 2, "Dica: em cada aba, use as setas ▼ do cabeçalho para filtrar e ordenar — e o botão ◀ PAINEL para voltar.").font = Font(size=9, italic=True, color="6E6E73")
+
+    # ── Abas de dados ──
+    refs_graf = {}
+    for ab in abas:
+        df = ab["df"].copy() if ab.get("df") is not None else pd.DataFrame()
+        sh = wb.create_sheet(ab["nome"][:31])
+        sh.sheet_view.showGridLines = False
+        ncol = max(len(df.columns), 4)
+        faixa_titulo(sh, ab["titulo"], ab.get("descricao", ""), ate_col=max(ncol, 8), tom=ab.get("tom", ""))
+        botao(sh, 5, 1, "◀  PAINEL", "Painel", "", largura=1)
+        sh.cell(5, 3, f"{len(df):,} linha(s)  ·  ▼ no cabeçalho filtra e ordena".replace(",", ".")).font = Font(size=9, italic=True, color="6E6E73")
+        if df.empty:
+            sh.cell(7, 1, "Sem dados no período.").font = Font(italic=True, color="6E6E73")
+            continue
+        h0 = 7
+        for j, c in enumerate(df.columns, start=1):
+            hc = sh.cell(h0, j, str(c)); tom_c = _rg_tom_coluna(c)
+            hc.font = Font(bold=True, color=_RG_DOURADO if not tom_c else "FFFFFF")
+            hc.fill = fill(_RG_PRETO if not tom_c else cor[tom_c])
+            hc.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        sh.row_dimensions[h0].height = 32
+        vals = df.where(pd.notna(df), None).values.tolist()
+        for i, row in enumerate(vals, start=h0 + 1):
+            for j, v in enumerate(row, start=1):
+                if isinstance(v, (np.integer,)): v = int(v)
+                elif isinstance(v, (np.floating,)): v = float(v)
+                elif isinstance(v, pd.Timestamp): v = v.to_pydatetime()
+                cc = sh.cell(i, j, v); cc.border = Border(bottom=fino)
+                if isinstance(v, int) and not isinstance(v, bool): cc.number_format = "#,##0"
+                elif isinstance(v, float): cc.number_format = "0.0%" if "%" in str(df.columns[j - 1]) else "#,##0.0"
+                elif hasattr(v, "year") and hasattr(v, "month"): cc.number_format = "dd/mm/yyyy"
+        ult = h0 + len(vals); ult_col = get_column_letter(len(df.columns))
+        # tabela do Excel = filtro/ordenação em cada coluna + linhas zebradas
+        nome_tab = re.sub(r"[^A-Za-z0-9_]", "", unicodedata.normalize("NFKD", ab["nome"]).encode("ascii", "ignore").decode()) or "Tabela"
+        tab = Table(displayName=f"t_{nome_tab}"[:250], ref=f"A{h0}:{ult_col}{ult}")
+        tab.tableStyleInfo = TableStyleInfo(name="TableStyleLight1", showRowStripes=True)
+        sh.add_table(tab)
+        sh.freeze_panes = sh.cell(h0 + 1, 2)
+        # larguras
+        for j, c in enumerate(df.columns, start=1):
+            if pd.api.types.is_datetime64_any_dtype(df[c]):
+                sh.column_dimensions[get_column_letter(j)].width = 12; continue
+            amostra = [len(str(c))] + [len(str(x)) for x in df.iloc[:200, j - 1].tolist()]
+            sh.column_dimensions[get_column_letter(j)].width = min(max(10, max(amostra) * 1.1 + 2), 48)
+        # formatação condicional por tipo de coluna
+        for j, c in enumerate(df.columns, start=1):
+            L = get_column_letter(j); rng = f"{L}{h0 + 1}:{L}{ult}"
+            tom_c = _rg_tom_coluna(c); serie = df[c]
+            numerica = pd.api.types.is_numeric_dtype(serie) and not pd.api.types.is_bool_dtype(serie)
+            if "%" in str(c) and numerica:
+                sh.conditional_formatting.add(rng, ColorScaleRule(start_type="num", start_value=0, start_color="F8D7DA",
+                                                                  mid_type="percentile", mid_value=50, mid_color="FFF3CD",
+                                                                  end_type="max", end_color="D4EDDA"))
+            elif numerica and tom_c:
+                sh.conditional_formatting.add(rng, DataBarRule(start_type="num", start_value=0, end_type="max", color=cor[tom_c]))
+                sh.conditional_formatting.add(rng, CellIsRule(operator="greaterThan", formula=["0"],
+                                                              font=Font(bold=True, color=cor[tom_c])))
+            elif numerica and j > 1 and serie.nunique() > 1:
+                sh.conditional_formatting.add(rng, DataBarRule(start_type="num", start_value=0, end_type="max", color=_RG_DOURADO))
+            elif serie.dtype == object:
+                txt = serie.astype(str)
+                if txt.str.contains("De Nigris|✅", regex=True).any() or tom_c:
+                    for chave, tom_v in (("✅", "azul"), ("De Nigris", "azul"), ("⚠️", "verm"), ("Concorr", "verm"),
+                                         ("Não cad", "verde"), ("Oportun", "verde")):
+                        sh.conditional_formatting.add(rng, FormulaRule(formula=[f'ISNUMBER(SEARCH("{chave}",{L}{h0 + 1}))'],
+                                                                       fill=fill(cor_cl[tom_v]), font=Font(bold=True, color=cor[tom_v])))
+        dl = ab.get("destaque_linha")
+        if dl and dl[0] in df.columns:
+            jcol = get_column_letter(list(df.columns).index(dl[0]) + 1)
+            sh.conditional_formatting.add(f"A{h0 + 1}:{ult_col}{ult}",
+                FormulaRule(formula=[f'ISNUMBER(SEARCH("{dl[1]}",${jcol}{h0 + 1}))'], fill=fill(cor_cl[dl[2]])))
+        refs_graf[ab["nome"]] = (sh, h0, ult, list(df.columns))
+
+    # ── Gráficos no painel (nativos do Excel) ──
+    def _col(nome_aba, nome_col):
+        sh, h0, ult, cols = refs_graf[nome_aba]
+        j = cols.index(nome_col) + 1
+        return sh, j, h0, ult
+    _posicoes = [f"B{linha_graf}", f"I{linha_graf}", f"B{linha_graf + 18}", f"I{linha_graf + 18}"]
+    for g in [x for ab in abas for x in ab.get("graficos", [])][:4]:
+        try:
+            if g["aba"] not in refs_graf: continue
+            sh, jx, h0, ult = _col(g["aba"], g["x"])
+            ult_g = min(ult, h0 + g.get("top", 12))
+            ch = BarChart(); ch.type = "bar" if g.get("horizontal") else "col"; ch.title = g["titulo"]
+            if g.get("empilhado"):
+                ch.grouping = "stacked"; ch.overlap = 100
+            for ycol, cc in zip(g["y"], g.get("cores", [])):
+                _, jy, _, _ = _col(g["aba"], ycol)
+                ch.add_data(Reference(sh, min_col=jy, min_row=h0, max_row=ult_g), titles_from_data=True)
+                ch.series[-1].graphicalProperties.solidFill = cc
+                ch.series[-1].graphicalProperties.line.solidFill = cc
+            ch.set_categories(Reference(sh, min_col=jx, min_row=h0 + 1, max_row=ult_g))
+            if g.get("horizontal"):
+                ch.x_axis.scaling.orientation = "maxMin"
+            ch.legend.position = "b"
+            ch.height = 8.5; ch.width = 16
+            ws.add_chart(ch, _posicoes.pop(0))
+        except Exception:
+            continue
+    wb.active = 0
+    out = BytesIO(); wb.save(out)
+    return out.getvalue()
+
+def montar_relatorio_gerencial(df_g, cnpjs_cart, segmento, periodo):
+    """df_g: emplacamentos do período já filtrados, com coluna 'Consultor'. Retorna bytes do xlsx."""
+    d = df_g.copy()
+    d["_dn"] = is_denigris(d["Concessionário"]).astype(int)
+    d["_cart"] = d["CNPJ_NORM"].isin(cnpjs_cart)
+    d["Consultor"] = d["Consultor"].fillna("Sem vendedor").astype(str).replace({"": "Sem vendedor", "nan": "Sem vendedor"})
+    tot = len(d); dn = int(d["_dn"].sum()); conc = tot - dn
+    mb = d["Marca"].astype(str).str.upper().str.contains("BENZ", na=False) if "Marca" in d.columns else pd.Series(False, index=d.index)
+    n_mb = int(mb.sum())
+    perd = d[d["_cart"] & (d["_dn"] == 0)]
+    opp = d[~d["_cart"]]
+    _dt = lambda s: pd.to_datetime(s, errors="coerce")
+
+    cons = d.groupby("Consultor").agg(Emplacamentos=("Chassi", "count"), **{"De Nigris": ("_dn", "sum")},
+                                       Clientes=("CNPJ_NORM", "nunique")).reset_index()
+    cons["Concorrência"] = cons["Emplacamentos"] - cons["De Nigris"]
+    cons["% De Nigris"] = (cons["De Nigris"] / cons["Emplacamentos"]).round(3)
+    cons["Vendas perdidas (carteira)"] = cons["Consultor"].map(perd.groupby("Consultor").size()).fillna(0).astype(int)
+    cons["Oportunidades (clientes não cadastrados)"] = cons["Consultor"].map(opp.groupby("Consultor")["CNPJ_NORM"].nunique()).fillna(0).astype(int)
+    cons = cons[["Consultor", "Emplacamentos", "De Nigris", "Concorrência", "% De Nigris", "Clientes",
+                 "Vendas perdidas (carteira)", "Oportunidades (clientes não cadastrados)"]].sort_values("Emplacamentos", ascending=False)
+
+    perd_d = perd.sort_values("Data emplacamento", ascending=False)
+    perd_d = pd.DataFrame({"Data": _dt(perd_d["Data emplacamento"]), "Cliente": perd_d["NOMEPROPRIETARIO"],
+                           "CNPJ": perd_d["CPFCNPJPROPRIETARIO"], "Cidade": perd_d["NO_CIDADE"], "Consultor": perd_d["Consultor"],
+                           "Concorrente (perda)": perd_d["Concessionário"], "Modelo": perd_d["Modelo"],
+                           "Placa": perd_d["Placa"] if "Placa" in perd_d.columns else ""})
+
+    def _por_cliente(x):
+        g = x.sort_values("Data emplacamento").groupby("CNPJ_NORM")
+        r = g.agg(Cliente=("NOMEPROPRIETARIO", "last"), CNPJ=("CPFCNPJPROPRIETARIO", "last"), Cidade=("NO_CIDADE", "last"),
+                  Consultor=("Consultor", "last"), Emplacamentos=("Chassi", "count"), **{"De Nigris": ("_dn", "sum")},
+                  **{"Último modelo": ("Modelo", "last")}, **{"Última compra": ("Data emplacamento", "max")}).reset_index()
+        r["Concorrência"] = r["Emplacamentos"] - r["De Nigris"]
+        r["Concessionária principal"] = r["CNPJ_NORM"].map(x.groupby("CNPJ_NORM")["Concessionário"].agg(_moda_segura))
+        r["Última compra"] = _dt(r["Última compra"])
+        return r
+    opp_c = _por_cliente(opp).sort_values("Emplacamentos", ascending=False) if not opp.empty else pd.DataFrame()
+    if not opp_c.empty:
+        opp_c = opp_c[["Cliente", "CNPJ", "Cidade", "Consultor", "Emplacamentos", "De Nigris", "Concorrência",
+                       "Concessionária principal", "Último modelo", "Última compra"]]
+    cli = _por_cliente(d) if not d.empty else pd.DataFrame()
+    _lista = lambda col: d.groupby("CNPJ_NORM")[col].agg(lambda x: ", ".join(map(str, pd.unique(x.dropna())[:5]))) if col in d.columns else pd.Series(dtype=str)
+    if not cli.empty:
+        cli["Marcas"] = cli["CNPJ_NORM"].map(_lista("Marca"))
+        cli["Modelos"] = cli["CNPJ_NORM"].map(_lista("Modelo"))
+        cli["Concessionárias"] = cli["CNPJ_NORM"].map(_lista("Concessionário"))
+        cli["Situação"] = cli["CNPJ_NORM"].isin(cnpjs_cart).map({True: "Carteira", False: "Não cadastrado — oportunidade"})
+        cli["Comprou da De Nigris?"] = (cli["De Nigris"] > 0).map({True: "✅ Sim", False: "⚠️ Não"})
+        cli = cli.sort_values("Emplacamentos", ascending=False)[["Cliente", "CNPJ", "Cidade", "Consultor", "Situação",
+              "Emplacamentos", "De Nigris", "Concorrência", "Comprou da De Nigris?", "Concessionária principal", "Último modelo",
+              "Última compra", "Marcas", "Modelos", "Concessionárias"]]
+
+    cid = d.groupby("NO_CIDADE").agg(Emplacamentos=("Chassi", "count"), **{"De Nigris": ("_dn", "sum")},
+                                     Clientes=("CNPJ_NORM", "nunique")).reset_index().rename(columns={"NO_CIDADE": "Cidade"})
+    cid["Concorrência"] = cid["Emplacamentos"] - cid["De Nigris"]
+    cid["% De Nigris"] = (cid["De Nigris"] / cid["Emplacamentos"]).round(3)
+    cid["Oportunidades (clientes não cadastrados)"] = cid["Cidade"].map(opp.groupby("NO_CIDADE")["CNPJ_NORM"].nunique()).fillna(0).astype(int)
+    cid["Consultor(es)"] = cid["Cidade"].map(d.groupby("NO_CIDADE")["Consultor"].agg(lambda x: " / ".join(x.value_counts().index[:3])))
+    cid = cid[["Cidade", "Emplacamentos", "De Nigris", "Concorrência", "% De Nigris", "Clientes",
+               "Oportunidades (clientes não cadastrados)", "Consultor(es)"]].sort_values("Emplacamentos", ascending=False)
+
+    emp = d.sort_values("Data emplacamento", ascending=False)
+    emp = pd.DataFrame({"Data": _dt(emp["Data emplacamento"]), "Cliente": emp["NOMEPROPRIETARIO"], "CNPJ": emp["CPFCNPJPROPRIETARIO"],
+                        "Cidade": emp["NO_CIDADE"], "Bairro": emp["NO_BAIRRO"] if "NO_BAIRRO" in emp.columns else "",
+                        "Consultor": emp["Consultor"], "Situação": emp["_cart"].map({True: "Carteira", False: "Não cadastrado — oportunidade"}),
+                        "Concessionária": emp["Concessionário"], "Tipo": emp["_dn"].map({1: "✅ De Nigris", 0: "⚠️ Concorrente"}),
+                        "Marca": emp["Marca"] if "Marca" in emp.columns else "", "Modelo": emp["Modelo"],
+                        "Segmento": emp["Segmento"] if "Segmento" in emp.columns else "",
+                        "Placa": emp["Placa"] if "Placa" in emp.columns else "", "Chassi": emp["Chassi"]})
+
+    concs = d.groupby("Concessionário").agg(Emplacamentos=("Chassi", "count"), Clientes=("CNPJ_NORM", "nunique"),
+                                            _dn=("_dn", "max")).reset_index().sort_values("Emplacamentos", ascending=False)
+    concs.insert(1, "Tipo", concs.pop("_dn").map({1: "✅ De Nigris", 0: "⚠️ Concorrente"}))
+    concs["% do total"] = (concs["Emplacamentos"] / max(tot, 1)).round(3)
+    concs_conc = concs[concs["Tipo"] == "⚠️ Concorrente"].rename(columns={"Emplacamentos": "Emplacamentos na concorrência"})
+
+    mods = d.groupby("Modelo").agg(Emplacamentos=("Chassi", "count"), **{"De Nigris": ("_dn", "sum")}).reset_index()
+    mods["Concorrência"] = mods["Emplacamentos"] - mods["De Nigris"]
+    mods["% De Nigris"] = (mods["De Nigris"] / mods["Emplacamentos"]).round(3)
+    mods = mods.sort_values("Emplacamentos", ascending=False)
+
+    _f = lambda n: f"{int(n):,}".replace(",", ".")
+    kpis = [("Emplacamentos", tot, f"{_f(d['CNPJ_NORM'].nunique())} clientes", ""),
+            ("De Nigris", dn, f"{round(dn / tot * 100, 1) if tot else 0}% do total · {round(dn / n_mb * 100, 1) if n_mb else 0}% das Mercedes", "azul"),
+            ("Concorrência", conc, f"{_f(int((mb & (d['_dn'] == 0)).sum()))} Mercedes em outra concessionária", "verm"),
+            ("Market share", f"{round(dn / tot * 100, 1) if tot else 0}%", "De Nigris sobre o total do período", "ouro"),
+            ("Vendas perdidas", len(perd), f"{_f(perd['CNPJ_NORM'].nunique())} clientes da carteira na concorrência", "verm"),
+            ("Oportunidades", opp["CNPJ_NORM"].nunique(), f"{_f(len(opp))} emplacamentos de não cadastrados", "verde")]
+    abas = [
+        {"nome": "Consultores", "botao": "Consultores", "titulo": "Desempenho por consultor", "icone": "👥", "tom": "",
+         "descricao": "Emplacamentos, De Nigris x concorrência, vendas perdidas e oportunidades de cada consultor.", "df": cons,
+         "graficos": [{"aba": "Consultores", "titulo": "De Nigris x Concorrência por consultor", "x": "Consultor",
+                       "y": ["De Nigris", "Concorrência"], "cores": [_RG_AZUL, _RG_VERM], "empilhado": True, "top": 15}]},
+        {"nome": "Vendas Perdidas", "botao": "Vendas perdidas", "titulo": "🚨 Vendas perdidas — carteira comprou na concorrência", "icone": "🚨", "tom": "verm",
+         "descricao": "Cada linha é um veículo de cliente da carteira emplacado em outra concessionária.", "df": perd_d},
+        {"nome": "Oportunidades", "botao": "Oportunidades", "titulo": "🎯 Oportunidades — clientes não cadastrados", "icone": "🎯", "tom": "verde",
+         "descricao": "Quem emplacou no período e não está na carteira de ninguém. Ordenado por volume.", "df": opp_c},
+        {"nome": "Concorrentes", "botao": "Concorrentes", "titulo": "Para quem estamos perdendo", "icone": "🏁", "tom": "verm",
+         "descricao": "Concessionárias concorrentes no período.", "df": concs_conc,
+         "graficos": [{"aba": "Concorrentes", "titulo": "Top concorrentes (emplacamentos)", "x": "Concessionário",
+                       "y": ["Emplacamentos na concorrência"], "cores": [_RG_VERM], "horizontal": True, "top": 10}]},
+        {"nome": "Concessionarias", "botao": "Concessionárias", "titulo": "Ranking de concessionárias", "icone": "🏢", "tom": "azul",
+         "descricao": "Todas as concessionárias — De Nigris em azul, concorrentes em vermelho.", "df": concs},
+        {"nome": "Modelos", "botao": "Modelos", "titulo": "Volume por modelo", "icone": "🚚", "tom": "ouro",
+         "descricao": "Quantos de cada modelo, quanto foi De Nigris e quanto foi concorrência.", "df": mods,
+         "graficos": [{"aba": "Modelos", "titulo": "Top modelos — De Nigris x Concorrência", "x": "Modelo",
+                       "y": ["De Nigris", "Concorrência"], "cores": [_RG_AZUL, _RG_VERM], "empilhado": True, "horizontal": True, "top": 10}]},
+        {"nome": "Cidades", "botao": "Cidades", "titulo": "Emplacamentos por cidade", "icone": "📍", "tom": "ouro",
+         "descricao": "Volume de cada cidade, quanto foi De Nigris, concorrência e oportunidades.", "df": cid},
+        {"nome": "Emplacamentos", "botao": "Emplacamentos", "titulo": "Todos os emplacamentos do período", "icone": "🧾", "tom": "",
+         "descricao": "Um veículo por linha — filtre por consultor, cidade, concessionária, modelo ou situação.", "df": emp,
+         "destaque_linha": ("Tipo", "De Nigris", "azul")},
+        {"nome": "Clientes", "botao": "Clientes", "titulo": "Volume por cliente", "icone": "📋", "tom": "",
+         "descricao": "Situação de cada cliente: carteira ou oportunidade, e se comprou da De Nigris.", "df": cli,
+         "destaque_linha": ("Situação", "Não cadastrado", "verde")},
+    ]
+    return gerar_relatorio_gerencial_xlsx(segmento, periodo, kpis, abas)
+
 def registrar_acesso(login, migrar_hash_de=None):
     """Último acesso em memória. Só grava no GitHub ao migrar a senha para o formato seguro
     (ou 1x/dia se PERSISTIR_ULTIMO_ACESSO=true). Antes, todo login gerava commit e reiniciava o app."""
@@ -1294,6 +1752,11 @@ def get_vendedores_ativos():
 def get_consultor_distribuido(cnpj_norm, vendedores_ativos):
     """Distribui CNPJs de forma equilibrada e determinística entre os vendedores."""
     if not vendedores_ativos: return None
+    try:
+        if str(cnpj_norm) in (st.session_state.get("_excl_cnpjs") or ()):
+            return "GESTÃO"
+    except Exception:
+        pass
     h = int(hashlib.md5(cnpj_norm.encode()).hexdigest(), 16)
     idx = h % len(vendedores_ativos)
     return vendedores_ativos[idx]
@@ -2251,6 +2714,7 @@ df_area = st.session_state.df_area
 df_cart = st.session_state.df_cart
 # df_emp já foi mergeado em carregar_dados_se_necessario com cache
 df_emp = st.session_state.get("_df_emp_merged")
+df_emp, df_cart = aplicar_exclusoes(df_emp, df_cart, perfil)
 
 PAGINAS_GESTOR  = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun."),("admin","⚙️","Admin")]
 PAGINAS_GERENTE = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun.")]
@@ -3951,6 +4415,32 @@ elif pagina == "gestao":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True, key="dl_sdr")
 
+    # ── Relatório gerencial — um único Excel com tudo, pronto pra enviar à gerência ──
+    st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown('<div class="sec-title">📊 Relatório Gerencial</div>', unsafe_allow_html=True)
+    st.caption("Abre no Excel com painel de indicadores, gráficos, botões para navegar entre as abas e filtro/ordenação "
+               "em cada coluna. Azul = De Nigris · vermelho = perdas · verde = oportunidades. Inclui volume por cliente, "
+               "por cidade, por consultor, por modelo e a lista completa de emplacamentos.")
+    _per_rel = (", ".join(mes_s_g) if mes_s_g and len(mes_s_g) < 12 else "Ano todo") + " · " + (", ".join(str(a) for a in anos_s_g) if anos_s_g else "todos os anos")
+    _chave_rel = ("van", _per_rel, len(df_g), str(cons_s_g))
+    if st.button("📊 Preparar relatório gerencial", use_container_width=True, key="btn_prep_rel_g"):
+        with st.spinner("Montando o relatório..."):
+            _dr = df_g.copy()
+            _cart_v = (df_cart.drop_duplicates("CNPJ_NORM").set_index("CNPJ_NORM")["VENDEDOR"].astype(str).str.strip().str.title().to_dict()
+                       if df_cart is not None else {})
+            _vends_r = get_vendedores_ativos()
+            _uni = pd.Series(_dr["CNPJ_NORM"].astype(str).unique())
+            _dono = {c: (_cart_v.get(c) or (get_consultor_distribuido(c, _vends_r) or "Sem vendedor").title()) for c in _uni}
+            _dr["Consultor"] = _dr["CNPJ_NORM"].astype(str).map(_dono)
+            _cn_cart = set(df_cart["CNPJ_NORM"].dropna()) if df_cart is not None else set()
+            st.session_state["_rel_g"] = (_chave_rel, montar_relatorio_gerencial(_dr, _cn_cart, "Vans", _per_rel))
+    _rel_ok = st.session_state.get("_rel_g")
+    if _rel_ok and _rel_ok[0] == _chave_rel:
+        st.download_button("⬇️ Baixar relatório gerencial (Excel)", _rel_ok[1],
+            file_name=f"relatorio_gerencial_vans_{'-'.join(str(a) for a in anos_s_g) if anos_s_g else 'geral'}.xlsx", type="primary",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True, key="dl_dashboard_gerencial")
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # PÁGINA: OPORTUNIDADES
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -4083,7 +4573,7 @@ elif pagina == "admin":
     st.markdown("""<div class="page-header"><h1>⚙️ Administração</h1>
     <p>Usuários · Dados · Configurações</p></div>""", unsafe_allow_html=True)
 
-    tab_u, tab_d = st.tabs(["👥 Usuários","📂 Gerenciar Dados"])
+    tab_u, tab_d, tab_excl = st.tabs(["👥 Usuários","📂 Gerenciar Dados","🚫 Exclusões"])
 
     # ── TAB USUÁRIOS ──
     with tab_u:
@@ -4354,5 +4844,86 @@ elif pagina == "admin":
                     st.session_state["_df_emp_merged"] = None
                     st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
+
+
+    with tab_excl:
+        st.markdown('<div class="sec-title">🚫 Clientes excluídos dos vendedores</div>', unsafe_allow_html=True)
+        st.caption("Use para locadoras, pessoas físicas sem documento e contas tratadas pela gestão. O cliente some de todas as "
+                   "telas dos vendedores e não é atribuído a ninguém. Gestor e gerente continuam vendo, marcado como \"Gestão\".")
+        _st_ex = _excl_store()
+        _itens, _pf, _termos = _excl_cfg()
+        _base_ex = st.session_state.get("_df_emp_merged") if st.session_state.get("_df_emp_merged") is not None else df_emp
+
+        # 1) Pessoas físicas com CPF mascarado
+        st.markdown("**1. Pessoas físicas com CPF mascarado (***.***.***-**)**")
+        _n_pf_l = int(_base_ex["CPFCNPJPROPRIETARIO"].astype(str).str.contains("*", regex=False, na=False).sum()) if _base_ex is not None else 0
+        _novo_pf = st.toggle(f"Ocultar dos vendedores ({_n_pf_l:,} emplacamentos de pessoa física sem CPF visível)".replace(",", "."),
+                             value=_pf, key="excl_pf_toggle")
+        if _novo_pf != _pf:
+            ok = salvar_exclusoes(pf=_novo_pf)
+            (st.success if ok else st.warning)("✅ Regra salva." if ok else _st_ex["erro"]); st.rerun()
+
+        # 2) Por nome
+        st.markdown("**2. Excluir por nome** — todo cliente cujo nome contém o termo (ex.: LOCADORA, LOCALIZA, MOVIDA, RENT)")
+        with st.form("form_excl_termo", clear_on_submit=True):
+            ct1, ct2 = st.columns([3, 1])
+            with ct1:
+                novo_termo = st.text_input("Termo no nome", placeholder="Ex.: LOCADORA", label_visibility="collapsed")
+            with ct2:
+                add_termo = st.form_submit_button("➕ Adicionar termo", use_container_width=True)
+        if add_termo and (novo_termo or "").strip():
+            ok = salvar_exclusoes(termos=_termos + [novo_termo.strip().upper()])
+            (st.success if ok else st.warning)("✅ Termo salvo." if ok else _st_ex["erro"]); st.rerun()
+        if _termos and _base_ex is not None:
+            _nomes_ex = norm_str_series(_base_ex["NOMEPROPRIETARIO"].fillna("").astype(str))
+            _tt = pd.DataFrame([{"Termo": t, "Clientes atingidos": int(_base_ex.loc[_nomes_ex.str.contains(norm_str(t), regex=False, na=False), "CNPJ_NORM"].nunique()),
+                                 "Emplacamentos": int(_nomes_ex.str.contains(norm_str(t), regex=False, na=False).sum())} for t in _termos])
+            st.dataframe(_tt, use_container_width=True, hide_index=True)
+            _rem_t = st.multiselect("Remover termo(s)", _termos, key="excl_rem_termos")
+            if _rem_t and st.button("↩️ Remover termo(s)", key="btn_excl_rem_termo"):
+                salvar_exclusoes(termos=[t for t in _termos if t not in _rem_t]); st.rerun()
+
+        # 3) Por CNPJ
+        st.markdown("**3. Excluir um cliente específico (CNPJ ou CPF)**")
+        with st.form("form_excl", clear_on_submit=True):
+            ce1, ce2 = st.columns([1.2, 2])
+            with ce1:
+                novo_cnpj = st.text_input("CNPJ ou CPF", placeholder="00.000.000/0000-00")
+            with ce2:
+                novo_motivo = st.text_input("Motivo", placeholder="Ex.: locadora — atendida pela gestão")
+            add_ex = st.form_submit_button("➕ Excluir dos vendedores", use_container_width=True)
+        if add_ex:
+            _cn = re.sub(r"\D", "", novo_cnpj or "")
+            if len(_cn) not in (11, 14):
+                st.error("Digite um CNPJ (14 dígitos) ou CPF (11 dígitos) válido.")
+            else:
+                _nome_ex = "—"
+                if _base_ex is not None:
+                    _hit = _base_ex[_base_ex["CNPJ_NORM"] == _cn]
+                    if not _hit.empty: _nome_ex = safe_str(_hit["NOMEPROPRIETARIO"].iloc[0], "—")
+                _itens[_cn] = {"nome": _nome_ex, "motivo": (novo_motivo or "").strip() or "—",
+                               "por": st.session_state.user, "em": _agora_brt().strftime("%d/%m/%Y %H:%M")}
+                ok = salvar_exclusoes(itens=_itens)
+                (st.success if ok else st.warning)(f"✅ {_nome_ex} excluído dos vendedores." if ok else _st_ex["erro"])
+                st.rerun()
+        if _itens:
+            _vol = _base_ex.groupby("CNPJ_NORM").size() if _base_ex is not None else pd.Series(dtype=int)
+            _ano = _base_ex[pd.to_datetime(_base_ex["Data emplacamento"], errors="coerce").dt.year == pd.Timestamp.now().year].groupby("CNPJ_NORM").size() if _base_ex is not None else pd.Series(dtype=int)
+            _tab = pd.DataFrame([{"CNPJ": k, "Cliente": v.get("nome", "—"), "Motivo": v.get("motivo", "—"),
+                                  "Emplacamentos (total)": int(_vol.get(k, 0)), f"Em {pd.Timestamp.now().year}": int(_ano.get(k, 0)),
+                                  "Incluído por": v.get("por", "—"), "Em": v.get("em", "—")} for k, v in _itens.items()])
+            st.dataframe(_tab, use_container_width=True, hide_index=True)
+            _rem = st.multiselect("Voltar a mostrar para os vendedores", list(_itens.keys()),
+                                  format_func=lambda k: f"{_itens[k].get('nome', k)} ({k})", key="excl_remover")
+            if _rem and st.button("↩️ Remover da exclusão", key="btn_excl_rem"):
+                for k in _rem: _itens.pop(k, None)
+                salvar_exclusoes(itens=_itens); st.rerun()
+
+        if _base_ex is not None and (_itens or _pf or _termos):
+            _m_tot = mascara_exclusao(_base_ex)
+            st.info(f"Hoje ficam fora das telas dos vendedores: **{int(_base_ex.loc[_m_tot, 'CNPJ_NORM'].nunique()):,} clientes** · "
+                    f"**{int(_m_tot.sum()):,} emplacamentos**.".replace(",", "."))
+        if _st_ex.get("erro"):
+            st.warning("⚠️ " + _st_ex["erro"])
 
 st.markdown('</div>', unsafe_allow_html=True)
