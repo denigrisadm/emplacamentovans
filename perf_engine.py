@@ -22,9 +22,9 @@ DEFAULT_CFG = {
     # check-ins nestes endereços não contam (a própria loja)
     "enderecos_excluidos": ["AV DR RUDGE RAMOS"],
     # Acordo de Metas 2026: Caminhão 72 veículos/ano, 12 cotas/ano, 12 check-ins/semana (576/ano);
-    # Van 4 veículos/mês, 1 cota/mês, 20 visitas/semana com 70% presenciais (≈14/semana), 4 clientes novos/mês.
+    # Van (confirmado pelo gestor em 09/12/2026): 4 veículos/mês, 32 check-ins/mês, 1 cota/mês, 4 clientes novos/mês (meta).
     "metas_equipe": {"Caminhão": {"vendas": 3, "visitas": 48, "consorcio": 1, "prospeccao": 0},
-                     "Van": {"vendas": 4, "visitas": 56, "consorcio": 1, "prospeccao": 4}},
+                     "Van": {"vendas": 4, "visitas": 32, "consorcio": 1, "prospeccao": 4}},
     "equipes": {"Caminhão": {"gestor_nome": "Wagner Marcelino", "gestor_email": ""},
                 "Van": {"gestor_nome": "Nina Barbato", "gestor_email": ""}},
     "email": {"cc": "", "assunto": "Sua Performance — {mes}", "remetente_nome": "Gestão Comercial De Nigris"},
@@ -307,7 +307,14 @@ def _vendas_de(df):
         "modelo": df[_col(df, "Modelo")].astype(str).str.strip() if _col(df, "Modelo") else "",
         "chassi": df[_col(df, "Chassi Completo", "Chassi")].astype(str).str.strip() if _col(df, "Chassi Completo", "Chassi") else "",
     })
-    return out[out["data"].notna() & (out["vendedor_bruto"].str.len() > 1)]
+    out = out[out["data"].notna() & (out["vendedor_bruto"].str.len() > 1)]
+    # Ano digitado errado na planilha (ex.: 07/08/2027 lançado em 2026): data no futuro volta para o ano corrente
+    hoje = pd.Timestamp(_dt.date.today())
+    fut = out["data"] > hoje + pd.Timedelta(days=31)
+    if fut.any():
+        out = out.copy()
+        out.loc[fut, "data"] = out.loc[fut, "data"].map(lambda d: d.replace(year=hoje.year) if d.replace(year=hoje.year) <= hoje + pd.Timedelta(days=31) else d.replace(year=hoje.year - 1))
+    return out
 
 
 def ler_consorcio(fonte, ano=None, nome_arquivo=""):
