@@ -1,0 +1,157 @@
+{
+  "pesos": {
+    "visitas": 50,
+    "prospeccao": 50,
+    "vendas": 70,
+    "consorcio": 30,
+    "esforco_na_nota": 50
+  },
+  "metas_padrao": {
+    "vendas": 3,
+    "visitas": 48,
+    "consorcio": 1,
+    "prospeccao": 0
+  },
+  "enderecos_excluidos": [
+    "AV DR RUDGE RAMOS"
+  ],
+  "metas_equipe": {
+    "Caminhão": {
+      "vendas": 3,
+      "visitas": 48,
+      "consorcio": 1,
+      "prospeccao": 0
+    },
+    "Van": {
+      "vendas": 4,
+      "visitas": 32,
+      "consorcio": 1,
+      "prospeccao": 4
+    }
+  },
+  "equipes": {
+    "Caminhão": {
+      "gestor_nome": "Wagner Marcelino",
+      "gestor_email": ""
+    },
+    "Van": {
+      "gestor_nome": "Nina Barbato",
+      "gestor_email": ""
+    }
+  },
+  "email": {
+    "cc": "",
+    "assunto": "Sua Performance — {mes}",
+    "remetente_nome": "Gestão Comercial De Nigris"
+  },
+  "fontes_google": {
+    "vendas": {
+      "id": "1JSMgwkWG_DYLDe8L4cUwv-B5LskEdp73_ZUodDAQGrU",
+      "aba": "FATURAMENTO"
+    },
+    "leads": {
+      "id": "1J4J0W0iZrG5uPYKwoQic8T-CRZmbfVRBHPxlj1-DlMk",
+      "aba": "BASE_LEADS"
+    }
+  },
+  "vendedores": {
+    "EDIVANDA FERNANDES": {
+      "nome": "Edivanda Fernandes",
+      "equipe": "Van",
+      "email": "edivanda.fernandes@denigris.com.br",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "EDFERNANDE",
+        "EDFERNANDES",
+        "EFERNANDES",
+        "EDFERNADES",
+        "EDIVANDA RODRIGUES"
+      ]
+    },
+    "HELDER FARIA": {
+      "nome": "Helder Faria",
+      "equipe": "Van",
+      "email": "",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "HELDER FARIAS",
+        "HFARIAS",
+        "HFARIA"
+      ]
+    },
+    "OZENI RODRIGUES": {
+      "nome": "Ozeni Rodrigues",
+      "equipe": "Van",
+      "email": "",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "MARIA OZENI",
+        "MARIA OZENI SILVA",
+        "MARIA OZENI RODRIGUES",
+        "MARIA OZENI RODRIGUES DA SILVA",
+        "MSILVA",
+        "MSILA",
+        "MOZENI",
+        "OZENI"
+      ]
+    },
+    "MARCIA HENKEL": {
+      "nome": "Marcia Henkel",
+      "equipe": "Van",
+      "email": "",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "MHENKEL",
+        "MARCIA HENKEL FELIPPE",
+        "MFELIPPE",
+        "MARCIA FELIPPE",
+        "MARCIA FILIPPE",
+        "MARCIA FELIPPE HENKEL",
+        "MFILIPPE",
+        "MARCIA FELLIPE",
+        "MARCIA FELLIPPE HENKEL",
+        "MFELLIPE",
+        "MHENKELL"
+      ]
+    },
+    "HADASSA REGINA PALLONE VASCONCELOS": {
+      "nome": "Hadassa Vasconcelos",
+      "equipe": "Van",
+      "email": "",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "HADASSA PALLONE",
+        "HADASSA PALONE",
+        "HADASSA VASCONCELOS",
+        "HADASSA REGINA",
+        "HADASSA",
+        "HVASCONCELOS",
+        "HVASCONCEL",
+        "HREGINA",
+        "HPALONE"
+      ]
+    },
+    "MARIA PAULA BORELLI BARBOZA": {
+      "nome": "Maria Paula Borelli Barboza",
+      "equipe": "Van",
+      "email": "",
+      "ativo": true,
+      "metas": {},
+      "aliases": [
+        "PAULA BORELLI",
+        "MARIA PAULA BORELLI",
+        "MARIA PAULA BORELI",
+        "PBORELLI",
+        "MBARBOZA",
+        "MBORELLI",
+        "MBARBOSA"
+      ]
+    }
+  },
+  "frase": "“Os planos do diligente tendem à abundância.” — Provérbios 21:5"
+}
