@@ -2831,9 +2831,9 @@ df_emp = st.session_state.get("_df_emp_merged")
 df_emp = aplicar_vendas_comercial(df_emp)
 df_emp, df_cart = aplicar_exclusoes(df_emp, df_cart, perfil)
 
-PAGINAS_GESTOR  = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun."),("admin","⚙️","Admin")]
-PAGINAS_GERENTE = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun.")]
-PAGINAS_VEND    = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("oportunidades","🎯","Oportun.")]
+PAGINAS_GESTOR  = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun."),("performance","🏁","Performance"),("admin","⚙️","Admin")]
+PAGINAS_GERENTE = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("painel","📊","Painel"),("gestao","📈","Gestão"),("oportunidades","🎯","Oportun."),("performance","🏁","Performance")]
+PAGINAS_VEND    = [("busca","🔍","Busca"),("emplacamentos","📍","Emplacam."),("carteira","📋","Carteira"),("oportunidades","🎯","Oportun."),("performance","🏁","Performance")]
 
 if perfil == "gestor": PAGINAS = PAGINAS_GESTOR
 elif perfil == "gerente": PAGINAS = PAGINAS_GERENTE
@@ -2896,6 +2896,66 @@ with _nav_c1:
 with _nav_c2:
     with st.container(key="btn_sair"):
         st.button("Sair", key="sair", on_click=_sair, type="secondary", help="Encerrar sessão")
+
+# ════════════════════════════════════════════════════════════════
+# PERFORMANCE (mesmo módulo do app de Caminhão, equipe = Van)
+# ════════════════════════════════════════════════════════════════
+import performance as _perf
+import perf_engine as _pe
+
+
+def _perf_donos(emp, cart):
+    """Dono de cada emplacamento: vendedor da carteira; fora da carteira, o consultor distribuído pelo app."""
+    ch = ("_perf_donos", len(emp), str(emp["Data emplacamento"].max()), 0 if cart is None else len(cart),
+          tuple(get_vendedores_ativos()))
+    cache = st.session_state.get("_perf_donos_cache")
+    if cache and cache[0] == ch:
+        return cache[1]
+    ativos = get_vendedores_ativos()
+    cart_map = {}
+    if cart is not None and len(cart):
+        cart_map = dict(zip(cart["CNPJ_NORM"].astype(str), cart["VENDEDOR"].astype(str)))
+    mapa = {}
+    for c in emp["CNPJ_NORM"].astype(str).unique():
+        v = cart_map.get(c)
+        if v is None or str(v).strip() in ("", "—", "nan", "Nan"):
+            v = get_consultor_distribuido(c, ativos) or ""
+        mapa[c] = _pe.norm(v)
+    donos = emp["CNPJ_NORM"].astype(str).map(mapa)
+    st.session_state["_perf_donos_cache"] = (ch, donos)
+    return donos
+
+
+def _perf_mercado_van(ctx, chave, per, visitados, ini_per=None):
+    emp, cart = ctx["df_emp"], ctx["df_cart"]
+    if emp is None or not len(emp):
+        return None
+    univ = emp[_perf_donos(emp, cart) == chave]
+    if cart is not None and len(cart):
+        cart_v = cart[cart["VENDEDOR"].map(_pe.norm) == chave]
+        todos = set(cart["CNPJ_NORM"].dropna().astype(str))
+    else:
+        cart_v, todos = pd.DataFrame(columns=["CNPJ_NORM", "Nome"]), set()
+    mk = _pe.calcular_mercado(chave, per, emp, cart_v, univ, is_denigris, visitados, todos, ini_per)
+    if mk:
+        mk.update(tipo="distribuido", onde="seu mercado distribuído", onde_em="nos seus clientes distribuídos")
+    return mk
+
+
+def _ctx_performance():
+    try:
+        _ult = dict(_acessos_store().get("ultimo", {}))
+    except Exception:
+        _ult = {}
+    _us = st.session_state.users_db or {}
+    return {
+        "equipe": "Van", "perfil": perfil, "cons_key": cons_key, "nome": nome,
+        "df_emp": df_emp, "df_area": None, "df_cart": df_cart, "is_denigris": is_denigris,
+        "norm_str_series": norm_str_series, "gh_put_grande": _gh_put_grande,
+        "lista_vendedores": lambda: [(str(u.get("nome", k)).title(), u.get("consultor_key") or u.get("nome", k))
+                                     for k, u in _us.items() if u.get("perfil") == "vendedor"],
+        "mercado": _perf_mercado_van, "users": _us, "acessos_ultimo": _ult,
+    }
 
 # ════════════════════════════════════════════════════════════════
 # CONTEÚDO
@@ -4682,6 +4742,9 @@ elif pagina == "oportunidades":
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # PÁGINA: ADMIN
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+elif pagina == "performance":
+    _perf.render(_ctx_performance())
+
 elif pagina == "admin":
     if perfil != "gestor":
         st.error("Acesso restrito ao Administrador."); st.stop()
@@ -4737,6 +4800,10 @@ elif pagina == "admin":
             st.markdown('<div style="background:#fff0f0;border-left:4px solid #c0392b;padding:10px 14px;border-radius:8px;margin-bottom:10px;font-size:12px;">🔴 <strong>GitHub não configurado.</strong> Usuários só persistem até o próximo reboot. Configure <code>GH_TOKEN</code>, <code>GH_REPO</code> e <code>GH_BRANCH</code> nos Secrets do Streamlit Cloud (Settings → Secrets).</div>', unsafe_allow_html=True)
 
         painel_acessos(USERS)
+        try:
+            _perf.admin_fotos(_ctx_performance())
+        except Exception as _e:
+            st.warning(f"Fotos da Performance indisponíveis: {_e}")
 
         st.markdown('<div class="sec-title">➕ Criar / Editar Usuário</div>', unsafe_allow_html=True)
 
